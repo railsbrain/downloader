@@ -9,7 +9,7 @@ A simple Telegram bot with multiple skills:
 ## What it does
 
 - Accepts public X/Twitter/Instagram/Threads/YouTube links in chat
-- Supports `/download`, `/quote`, `/quote_random`, and `/meme`
+- Supports `/download`, `/mp3` (YouTube audio as MP3), `/quote`, `/quote_random`, and `/meme`
 - Generates meme images using Pillow
 - Sends media back to the user in Telegram
 - Cleans up temporary files after sending

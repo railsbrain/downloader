@@ -5,6 +5,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     DOWNLOAD_DIR=/app/downloads
 
+# Deno is the JS runtime yt-dlp needs to solve YouTube challenges (avoids HTTP 403).
+COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
+
 WORKDIR /app
 
 RUN apt-get update \

@@ -1,4 +1,4 @@
 python-telegram-bot==21.10
 python-dotenv==1.0.1
-yt-dlp==2026.7.4
+yt-dlp[default]==2026.12.12
 Pillow==11.2.1

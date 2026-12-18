@@ -5,16 +5,18 @@ import random
 import re
 import subprocess
 import shutil
+import json
 import textwrap
 import time
+import urllib.request
 from datetime import date
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 from PIL import Image, ImageDraw, ImageFont
-from telegram import Message, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction
 from telegram.error import NetworkError
 from telegram.ext import (
@@ -263,7 +265,14 @@ def summarize_download_error(exc: Exception) -> str:
     return "The downloader failed before returning a detailed error."
 
 
-def get_format_candidates() -> list[str]:
+def is_youtube_url(url: str) -> bool:
+    host = urlsplit(url).netloc.lower()
+    return host.endswith(("youtube.com", "youtu.be"))
+
+
+def get_format_candidates(audio_only: bool = False) -> list[str]:
+    if audio_only:
+        return ["bestaudio/best"]
     return [
         # Prefer Telegram-friendly MP4 when it exists.
         "bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
@@ -319,7 +328,7 @@ def ensure_mobile_compatible_video(file_path: Path) -> Path:
         return file_path
 
 
-def download_media(url: str) -> dict[str, Any]:
+def download_media(url: str, audio_only: bool = False) -> dict[str, Any]:
     prepare_download_dir()
     download_root = DOWNLOAD_DIR / f"job_{time.time_ns()}"
     download_root.mkdir(parents=True, exist_ok=True)
@@ -332,9 +341,17 @@ def download_media(url: str) -> dict[str, Any]:
         filepath: str | None = None
 
         for candidate_url in candidate_urls:
-            for format_selector in get_format_candidates():
+            for format_selector in get_format_candidates(audio_only):
                 options = build_ydl_options(output_template, candidate_url)
                 options["format"] = format_selector
+                if audio_only:
+                    options["postprocessors"] = [
+                        {
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": "192",
+                        }
+                    ]
                 try:
                     with yt_dlp.YoutubeDL(options) as ydl:
                         info = ydl.extract_info(candidate_url, download=True)
@@ -376,7 +393,12 @@ def download_media(url: str) -> dict[str, Any]:
                 raise FileNotFoundError("Downloader finished, but no file was created.")
             file_path = candidates[0]
 
-        file_path = ensure_mobile_compatible_video(file_path)
+        if audio_only:
+            mp3_path = file_path.with_suffix(".mp3")
+            if mp3_path.exists():
+                file_path = mp3_path
+        else:
+            file_path = ensure_mobile_compatible_video(file_path)
 
         file_size = file_path.stat().st_size
         if file_size > MAX_DOWNLOAD_BYTES:
@@ -422,6 +444,22 @@ def looks_like_animation(media: dict[str, Any]) -> bool:
 def quote_of_the_day() -> dict[str, str]:
     index = date.today().toordinal() % len(QUOTE_LIBRARY)
     return QUOTE_LIBRARY[index]
+
+
+GREAT_ADVICE_SITE = "https://fucking-great-advice.ru"
+
+
+def fetch_great_advice() -> str:
+    request = urllib.request.Request(
+        f"{GREAT_ADVICE_SITE}/api/random",
+        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        data = json.load(response)
+    text = str(data.get("text", "")).strip()
+    if not text:
+        raise ValueError("The advice site returned an empty quote.")
+    return text
 
 
 def random_quote() -> dict[str, str]:
@@ -598,7 +636,15 @@ async def send_downloaded_media(message: Message, media: dict[str, Any]) -> None
     file_path: Path = media["path"]
     caption = build_caption(media)
     with file_path.open("rb") as media_file:
-        if looks_like_animation(media):
+        if media["ext"] == ".mp3":
+            await message.reply_audio(
+                audio=media_file,
+                caption=caption,
+                title=media["title"],
+                performer=media.get("uploader"),
+                duration=media.get("duration"),
+            )
+        elif looks_like_animation(media):
             await message.reply_animation(animation=media_file, caption=caption)
         elif media["ext"] in VIDEO_EXTENSIONS:
             await message.reply_video(
@@ -619,6 +665,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "I can help with a few things:\n\n"
         "/download <url> - download media from X, Instagram, Threads, or YouTube\n"
+        "/mp3 <youtube url> - download YouTube audio as MP3\n"
+        "/fucking_amazing_quote - random advice from fucking-great-advice.ru\n"
         "/quote - quote of the day\n"
         "/quote_random - random quote\n"
         "/meme top text | bottom text - create a meme image\n\n"
@@ -632,6 +680,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(
         "Commands:\n"
         "/download <url>\n"
+        "/mp3 <youtube url>\n"
         "/quote\n"
         "/quote_random\n"
         "/meme top text | bottom text\n\n"
@@ -659,13 +708,33 @@ async def quote_random_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(f'Random quote:\n"{quote["text"]}"\n- {quote["author"]}')
 
 
-async def process_x_download(message: Message, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
-    await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.UPLOAD_VIDEO)
-    status_message = await message.reply_text("Downloading media...")
+async def great_advice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message is None:
+        return
+    try:
+        text = await asyncio.to_thread(fetch_great_advice)
+    except Exception:
+        logger.exception("Failed to fetch great advice.")
+        await update.message.reply_text("The advice site is not answering right now. Try again in a moment.")
+        return
+
+    share_url = f"https://t.me/share/url?url={quote(GREAT_ADVICE_SITE, safe='')}&text={quote(text, safe='')}"
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Share with friends", url=share_url)]])
+    await update.message.reply_text(text, reply_markup=keyboard)
+
+
+async def process_x_download(
+    message: Message, context: ContextTypes.DEFAULT_TYPE, url: str, audio_only: bool = False
+) -> None:
+    await context.bot.send_chat_action(
+        chat_id=message.chat_id,
+        action=ChatAction.UPLOAD_VOICE if audio_only else ChatAction.UPLOAD_VIDEO,
+    )
+    status_message = await message.reply_text("Downloading audio..." if audio_only else "Downloading media...")
 
     media: dict[str, Any] | None = None
     try:
-        media = await asyncio.to_thread(download_media, url)
+        media = await asyncio.to_thread(download_media, url, audio_only)
         await send_downloaded_media(message, media)
         await status_message.edit_text("Done.")
     except ValueError as exc:
@@ -695,6 +764,21 @@ async def download_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     await process_x_download(update.message, context, url)
+
+
+async def mp3_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message is None:
+        return
+
+    raw_text = " ".join(context.args).strip()
+    if not raw_text and update.message.reply_to_message and update.message.reply_to_message.text:
+        raw_text = update.message.reply_to_message.text
+    url = extract_url(raw_text)
+    if not url or not is_youtube_url(url):
+        await update.message.reply_text("Use /mp3 followed by a youtube.com or youtu.be URL.")
+        return
+
+    await process_x_download(update.message, context, url, audio_only=True)
 
 
 async def meme_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -748,7 +832,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+BOT_COMMANDS = [
+    BotCommand("download", "Download media from X, Instagram, Threads or YouTube"),
+    BotCommand("mp3", "Download YouTube audio as MP3"),
+    BotCommand("fucking_amazing_quote", "Random advice from fucking-great-advice.ru"),
+    BotCommand("quote", "Quote of the day"),
+    BotCommand("quote_random", "Random quote"),
+    BotCommand("meme", "Create a meme: top text | bottom text"),
+    BotCommand("help", "Show help"),
+]
+
+
 async def post_init(application: Application) -> None:
+    # Populates the command menu Telegram shows when the user types "/".
+    await application.bot.set_my_commands(BOT_COMMANDS)
     logger.info("Bot is ready.")
     logger.info("Instagram cookies status: %s", instagram_cookies_status())
 
@@ -778,6 +875,8 @@ def main() -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("download", download_command))
+    application.add_handler(CommandHandler("mp3", mp3_command))
+    application.add_handler(CommandHandler("fucking_amazing_quote", great_advice_command))
     application.add_handler(CommandHandler("quote", quote_command))
     application.add_handler(CommandHandler("quote_random", quote_random_command))
     application.add_handler(CommandHandler("meme", meme_command))
