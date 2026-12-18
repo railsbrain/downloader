@@ -48,6 +48,8 @@ DEFAULT_FONT_CANDIDATES = (
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/System/Library/Fonts/Supplemental/Impact.ttf",
     "/Library/Fonts/Arial Bold.ttf",
+    # Linux / Docker (fonts-dejavu-core); supports Cyrillic.
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 )
 
 QUOTE_LIBRARY = [
@@ -666,7 +668,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "I can help with a few things:\n\n"
         "/download <url> - download media from X, Instagram, Threads, or YouTube\n"
         "/mp3 <youtube url> - download YouTube audio as MP3\n"
-        "/fucking_amazing_quote - random advice from fucking-great-advice.ru\n"
+        "/amazing_quote - random advice from fucking-great-advice.ru\n"
         "/quote - quote of the day\n"
         "/quote_random - random quote\n"
         "/meme top text | bottom text - create a meme image\n\n"
@@ -708,6 +710,56 @@ async def quote_random_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(f'Random quote:\n"{quote["text"]}"\n- {quote["author"]}')
 
 
+def render_advice_card(text: str) -> Path:
+    prepare_download_dir()
+    job_dir = DOWNLOAD_DIR / f"job_{time.time_ns()}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    output_path = job_dir / "advice.jpg"
+
+    image = create_gradient_background(MEME_IMAGE_SIZE)
+    draw = ImageDraw.Draw(image)
+    width, height = image.size
+    max_width = int(width * 0.84)
+    max_height = int(height * 0.7)
+
+    # Try several wrap widths and keep the one that allows the biggest font.
+    best: tuple[int, str, Any] | None = None
+    for chars in (34, 28, 22, 18, 14, 10):
+        wrapped = textwrap.fill(text, width=chars)
+        font = fit_font_size(draw, wrapped, max_width=max_width, max_height=max_height, initial_size=110)
+        size = getattr(font, "size", 24)
+        if best is None or size > best[0]:
+            best = (size, wrapped, font)
+    assert best is not None
+    font_size, wrapped, font = best
+
+    spacing = max(8, font_size // 5)
+    stroke = stroke_width_for(font_size)
+    draw.multiline_text(
+        (width / 2, height / 2),
+        wrapped,
+        font=font,
+        fill="white",
+        anchor="mm",
+        align="center",
+        spacing=spacing,
+        stroke_width=stroke,
+        stroke_fill="black",
+    )
+    small_font = load_font(30)
+    draw.text(
+        (width / 2, height - 50),
+        "fucking-great-advice.ru",
+        font=small_font,
+        fill="white",
+        anchor="mm",
+        stroke_width=2,
+        stroke_fill="black",
+    )
+    image.save(output_path, format="JPEG", quality=92)
+    return output_path
+
+
 async def great_advice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message is None:
         return
@@ -720,7 +772,18 @@ async def great_advice_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     share_url = f"https://t.me/share/url?url={quote(GREAT_ADVICE_SITE, safe='')}&text={quote(text, safe='')}"
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Share with friends", url=share_url)]])
-    await update.message.reply_text(text, reply_markup=keyboard)
+
+    card_path: Path | None = None
+    try:
+        card_path = await asyncio.to_thread(render_advice_card, text)
+        with card_path.open("rb") as image_file:
+            await update.message.reply_photo(photo=image_file, reply_markup=keyboard)
+    except Exception:
+        logger.exception("Failed to render advice card; falling back to text.")
+        await update.message.reply_text(text, reply_markup=keyboard)
+    finally:
+        if card_path is not None:
+            cleanup_path(card_path)
 
 
 async def process_x_download(
@@ -835,7 +898,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 BOT_COMMANDS = [
     BotCommand("download", "Download media from X, Instagram, Threads or YouTube"),
     BotCommand("mp3", "Download YouTube audio as MP3"),
-    BotCommand("fucking_amazing_quote", "Random advice from fucking-great-advice.ru"),
+    BotCommand("amazing_quote", "Random advice from fucking-great-advice.ru"),
     BotCommand("quote", "Quote of the day"),
     BotCommand("quote_random", "Random quote"),
     BotCommand("meme", "Create a meme: top text | bottom text"),
@@ -876,7 +939,7 @@ def main() -> None:
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("download", download_command))
     application.add_handler(CommandHandler("mp3", mp3_command))
-    application.add_handler(CommandHandler("fucking_amazing_quote", great_advice_command))
+    application.add_handler(CommandHandler("amazing_quote", great_advice_command))
     application.add_handler(CommandHandler("quote", quote_command))
     application.add_handler(CommandHandler("quote_random", quote_random_command))
     application.add_handler(CommandHandler("meme", meme_command))

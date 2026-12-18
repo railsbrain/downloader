@@ -13,6 +13,7 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
+        fonts-dejavu-core \
         gcc \
         libfreetype6-dev \
         libjpeg62-turbo-dev \
