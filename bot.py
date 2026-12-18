@@ -5,6 +5,7 @@ import random
 import re
 import subprocess
 import shutil
+import io
 import json
 import textwrap
 import time
@@ -15,7 +16,7 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urlsplit, urlunsplit
 
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatAction
 from telegram.error import NetworkError
@@ -451,7 +452,8 @@ def quote_of_the_day() -> dict[str, str]:
 GREAT_ADVICE_SITE = "https://fucking-great-advice.ru"
 
 
-def fetch_great_advice() -> str:
+def fetch_great_advice() -> tuple[str, str]:
+    """Return (text, permalink) for a random quote."""
     request = urllib.request.Request(
         f"{GREAT_ADVICE_SITE}/api/random",
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
@@ -461,7 +463,9 @@ def fetch_great_advice() -> str:
     text = str(data.get("text", "")).strip()
     if not text:
         raise ValueError("The advice site returned an empty quote.")
-    return text
+    advice_id = data.get("id")
+    link = f"{GREAT_ADVICE_SITE}/advice/{advice_id}/" if advice_id else GREAT_ADVICE_SITE
+    return text, link
 
 
 def random_quote() -> dict[str, str]:
@@ -710,51 +714,85 @@ async def quote_random_command(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(f'Random quote:\n"{quote["text"]}"\n- {quote["author"]}')
 
 
+ADVICE_FONT_PATH = Path(__file__).resolve().parent / "fonts" / "BebasNeue-Regular.ttf"
+# The site serves /data/frontpage/N.jpg for N = 1..78 today; probe a wider range so new photos get picked up,
+# and skip numbers that return an HTML page instead of an image.
+ADVICE_BACKGROUND_MAX = 150
+ADVICE_BACKGROUND_ATTEMPTS = 8
+
+
+def fetch_advice_background() -> Image.Image | None:
+    """Download a random background photo from the site; None if it is unreachable."""
+    numbers = list(range(1, ADVICE_BACKGROUND_MAX + 1))
+    random.shuffle(numbers)
+    for number in numbers[:ADVICE_BACKGROUND_ATTEMPTS]:
+        request = urllib.request.Request(
+            f"{GREAT_ADVICE_SITE}/data/frontpage/{number}.jpg",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                if not response.headers.get("Content-Type", "").startswith("image/"):
+                    continue
+                return Image.open(io.BytesIO(response.read())).convert("RGB")
+        except Exception as exc:
+            logger.warning("Could not fetch advice background %s: %s", number, exc)
+    return None
+
+
 def render_advice_card(text: str) -> Path:
     prepare_download_dir()
     job_dir = DOWNLOAD_DIR / f"job_{time.time_ns()}"
     job_dir.mkdir(parents=True, exist_ok=True)
     output_path = job_dir / "advice.jpg"
 
-    image = create_gradient_background(MEME_IMAGE_SIZE)
+    background = fetch_advice_background()
+    if background is not None:
+        image = ImageOps.fit(background, MEME_IMAGE_SIZE, method=Image.Resampling.LANCZOS)
+        # Darken slightly so white text stays readable on bright photos.
+        image = Image.blend(image, Image.new("RGB", MEME_IMAGE_SIZE, "black"), 0.45)
+    else:
+        image = create_gradient_background(MEME_IMAGE_SIZE)
+
     draw = ImageDraw.Draw(image)
     width, height = image.size
-    max_width = int(width * 0.84)
+    max_width = int(width * 0.8)
     max_height = int(height * 0.7)
 
-    # Try several wrap widths and keep the one that allows the biggest font.
+    def font_at(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        if ADVICE_FONT_PATH.exists():
+            return ImageFont.truetype(str(ADVICE_FONT_PATH), size=size)
+        return load_font(size)
+
+    # Like the site: uppercase, tall condensed letters. Pick the wrap width that allows the biggest font.
+    upper_text = text.upper()
     best: tuple[int, str, Any] | None = None
-    for chars in (34, 28, 22, 18, 14, 10):
-        wrapped = textwrap.fill(text, width=chars)
-        font = fit_font_size(draw, wrapped, max_width=max_width, max_height=max_height, initial_size=110)
-        size = getattr(font, "size", 24)
+    for chars in (30, 24, 18, 14, 10, 7):
+        wrapped = textwrap.fill(upper_text, width=chars)
+        size = 260
+        while size > 40:
+            font = font_at(size)
+            bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=int(size * 0.08))
+            if bbox[2] - bbox[0] <= max_width and bbox[3] - bbox[1] <= max_height:
+                break
+            size -= 6
         if best is None or size > best[0]:
-            best = (size, wrapped, font)
+            best = (size, wrapped, font_at(size))
     assert best is not None
     font_size, wrapped, font = best
 
-    spacing = max(8, font_size // 5)
-    stroke = stroke_width_for(font_size)
-    draw.multiline_text(
-        (width / 2, height / 2),
-        wrapped,
-        font=font,
-        fill="white",
-        anchor="mm",
-        align="center",
-        spacing=spacing,
-        stroke_width=stroke,
-        stroke_fill="black",
-    )
-    small_font = load_font(30)
+    spacing = int(font_size * 0.08)
+    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font, spacing=spacing)
+    x = (width - (bbox[2] - bbox[0])) / 2 - bbox[0]
+    y = (height - (bbox[3] - bbox[1])) / 2 - bbox[1]
+    draw.multiline_text((x, y), wrapped, font=font, fill="white", spacing=spacing, align="left")
+
     draw.text(
         (width / 2, height - 50),
-        "fucking-great-advice.ru",
-        font=small_font,
-        fill="white",
+        "FUCKING-GREAT-ADVICE.RU",
+        font=font_at(34),
+        fill=(255, 255, 255, 200),
         anchor="mm",
-        stroke_width=2,
-        stroke_fill="black",
     )
     image.save(output_path, format="JPEG", quality=92)
     return output_path
@@ -764,23 +802,25 @@ async def great_advice_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if update.message is None:
         return
     try:
-        text = await asyncio.to_thread(fetch_great_advice)
+        text, link = await asyncio.to_thread(fetch_great_advice)
     except Exception:
         logger.exception("Failed to fetch great advice.")
         await update.message.reply_text("The advice site is not answering right now. Try again in a moment.")
         return
 
-    share_url = f"https://t.me/share/url?url={quote(GREAT_ADVICE_SITE, safe='')}&text={quote(text, safe='')}"
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Share with friends", url=share_url)]])
+    share_url = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(text, safe='')}"
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Share with friends", url=share_url), InlineKeyboardButton("Open on site", url=link)]]
+    )
 
     card_path: Path | None = None
     try:
         card_path = await asyncio.to_thread(render_advice_card, text)
         with card_path.open("rb") as image_file:
-            await update.message.reply_photo(photo=image_file, reply_markup=keyboard)
+            await update.message.reply_photo(photo=image_file, caption=link, reply_markup=keyboard)
     except Exception:
         logger.exception("Failed to render advice card; falling back to text.")
-        await update.message.reply_text(text, reply_markup=keyboard)
+        await update.message.reply_text(f"{text}\n{link}", reply_markup=keyboard)
     finally:
         if card_path is not None:
             cleanup_path(card_path)

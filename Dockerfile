@@ -26,6 +26,7 @@ RUN pip install --upgrade pip \
     && pip install -r requirements.txt
 
 COPY bot.py README.md .env.example ./
+COPY fonts ./fonts
 RUN mkdir -p /app/downloads
 
 CMD ["python", "bot.py"]
